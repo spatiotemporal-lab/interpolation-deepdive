@@ -1,0 +1,530 @@
+---
+title: "Interpolation & Density Estimation"
+author: "Chantal Fuchs"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    theme: flatly
+engine: knitr
+---
+
+::: {.callout-note}
+**Declaration of AI Use:** Parts of this submission were developed with the
+assistance of Claude (Anthropic). The AI was used to help with code structure,
+debugging, and R syntax. All results were verified by me.
+:::
+
+---
+
+## Setup
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(sf)
+library(terra)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(gstat)
+library(spatstat)
+
+# Data paths
+path_luft   <- "data/luftqualitaet.gpkg"
+path_milan  <- "data/rotmilan.gpkg"
+path_schweiz <- "data/schweiz.gpkg"
+```
+
+---
+
+# Part 1 — Interpolation
+
+The goal of interpolation is to estimate values at locations where no
+measurements exist, based on nearby known values. This relies on
+**Tobler's First Law of Geography**: nearby things are more related than
+distant things (spatial autocorrelation).
+
+Here we interpolate NO₂ (nitrogen dioxide) measurements from 97 monitoring
+stations across Switzerland, using two approaches: IDW and Nearest Neighbour
+(Voronoi polygons).
+
+## Data
+
+```{r}
+#| label: load-luft
+
+# Load NO2 monitoring stations and Switzerland boundary
+luft    <- sf::st_read(path_luft,    quiet = TRUE)
+schweiz <- sf::st_read(path_schweiz, quiet = TRUE)
+
+# Ensure same CRS
+luft    <- sf::st_transform(luft,    sf::st_crs(schweiz))
+schweiz <- sf::st_transform(schweiz, sf::st_crs(schweiz))
+
+cat("NO2 stations:", nrow(luft), "\n")
+cat("CRS:", sf::st_crs(luft)$epsg, "\n")
+cat("NO2 range:", round(range(luft$value), 1), "µg/m³\n")
+```
+
+```{r}
+#| label: map-stations
+#| fig-width: 8
+#| fig-height: 6
+
+ggplot() +
+  geom_sf(data = schweiz, fill = "grey95", colour = "grey60", linewidth = 0.5) +
+  geom_sf(data = luft, aes(colour = value), size = 2.5) +
+  scale_colour_gradient2(
+    low = "steelblue", mid = "lightyellow", high = "firebrick",
+    midpoint = median(luft$value),
+    name = "NO₂ (µg/m³)"
+  ) +
+  labs(
+    title = "NO₂ Monitoring Stations in Switzerland",
+    subtitle = "97 measurement sites, 2015"
+  ) +
+  theme_void() +
+  theme(legend.position = "right")
+```
+
+## Exercise 1: Inverse Distance Weighting (IDW)
+
+IDW estimates values at unsampled locations by weighting known nearby values
+inversely to their distance. Closer stations get more weight. The parameter
+`idp` controls how quickly the influence decreases with distance (higher
+`idp` = more local influence).
+
+### Create interpolation grid
+
+```{r}
+#| label: make-grid
+
+# Create a regular grid over Switzerland
+# cellsize in metres (LV95), 5000m = 5km resolution
+grid <- sf::st_make_grid(schweiz, cellsize = 5000, what = "centers") |>
+  sf::st_as_sf() |>
+  sf::st_filter(schweiz)  # keep only points inside Switzerland
+
+cat("Grid points:", nrow(grid), "\n")
+```
+
+### Run IDW with different parameters
+
+```{r}
+#| label: idw-run
+#| message: false
+#| warning: false
+
+# IDW with default settings (idp = 2)
+idw_default <- gstat::idw(
+  formula  = value ~ 1,
+  locations = luft,
+  newdata   = grid,
+  idp       = 2
+)
+
+# IDW with stronger distance decay (idp = 4)
+idw_idp4 <- gstat::idw(
+  formula   = value ~ 1,
+  locations = luft,
+  newdata   = grid,
+  idp       = 4
+)
+
+# IDW with limited search radius (maxdist = 80km)
+idw_maxdist <- gstat::idw(
+  formula   = value ~ 1,
+  locations = luft,
+  newdata   = grid,
+  idp       = 2,
+  maxdist   = 80000,
+  nmin      = 3,
+  nmax      = 15
+)
+
+cat("IDW completed for all parameter settings.\n")
+```
+
+### Convert to raster and visualise
+
+```{r}
+#| label: idw-raster
+#| fig-width: 10
+#| fig-height: 8
+
+# Helper: convert IDW sf output to terra raster
+idw_to_raster <- function(idw_sf, template_sf, res = 5000) {
+  r_template <- terra::rast(
+    terra::vect(template_sf),
+    resolution = res
+  )
+  v <- terra::vect(idw_sf)
+  terra::rasterize(v, r_template, field = "var1.pred")
+}
+
+r_default  <- idw_to_raster(idw_default,  schweiz)
+r_idp4     <- idw_to_raster(idw_idp4,     schweiz)
+r_maxdist  <- idw_to_raster(idw_maxdist,  schweiz)
+
+# Mask to Switzerland
+mask_ch <- terra::vect(schweiz)
+r_default  <- terra::mask(r_default,  mask_ch)
+r_idp4     <- terra::mask(r_idp4,     mask_ch)
+r_maxdist  <- terra::mask(r_maxdist,  mask_ch)
+
+# Plot all three side by side
+par(mfrow = c(1, 3), mar = c(2, 1, 3, 1))
+
+plot(r_default,  main = "IDW  |  idp = 2 (default)",
+     col = hcl.colors(50, "RdYlBu", rev = TRUE))
+plot(mask_ch, add = TRUE, border = "grey40", lwd = 0.8)
+
+plot(r_idp4,     main = "IDW  |  idp = 4 (stronger decay)",
+     col = hcl.colors(50, "RdYlBu", rev = TRUE))
+plot(mask_ch, add = TRUE, border = "grey40", lwd = 0.8)
+
+plot(r_maxdist,  main = "IDW  |  maxdist = 80 km, nmax = 15",
+     col = hcl.colors(50, "RdYlBu", rev = TRUE))
+plot(mask_ch, add = TRUE, border = "grey40", lwd = 0.8)
+
+par(mfrow = c(1, 1))
+```
+
+### Discussion — IDW parameter effects
+
+A higher `idp` (distance power) makes the interpolation more local: the
+influence of distant stations drops off faster, so "bull's-eye" patterns
+appear around individual measuring points. With `idp = 2`, the result is
+smoother because distant stations still contribute meaningfully.
+
+Limiting `maxdist` and `nmax` also increases locality — cells near no
+station simply get fewer inputs, which can leave blank areas in sparse
+regions. For a relatively dense network like these 97 stations, `idp = 2`
+without a search radius limit tends to give the most coherent surface.
+
+---
+
+## Exercise 2: Nearest Neighbour (Voronoi / Thiessen Polygons)
+
+The simplest interpolation approach: every location gets the value of its
+nearest measuring station. This is implemented via Voronoi (Thiessen)
+polygons — each polygon contains all locations closer to its station than
+to any other.
+
+```{r}
+#| label: voronoi-interp
+#| message: false
+#| warning: false
+
+# Step 1: Combine all station points into a single MULTIPOINT
+luft_union <- sf::st_union(luft)
+
+# Step 2: Create Voronoi polygons
+voronoi_sfc <- sf::st_voronoi(luft_union)
+
+# Step 3: Convert sfc to sf — must go via GEOMETRYCOLLECTION first
+voronoi_sf <- voronoi_sfc |>
+  sf::st_as_sf() |>
+  sf::st_cast("GEOMETRYCOLLECTION") |>
+  sf::st_collection_extract("POLYGON")
+
+# Step 4: Clip to Switzerland boundary
+voronoi_ch <- sf::st_intersection(voronoi_sf, schweiz)
+
+# Step 5: Join the NO2 values from the nearest station
+voronoi_no2 <- sf::st_join(voronoi_ch, luft, join = sf::st_nearest_feature)
+
+cat("Voronoi polygons:", nrow(voronoi_no2), "\n")
+```
+
+```{r}
+#| label: voronoi-plot
+#| fig-width: 8
+#| fig-height: 6
+
+ggplot() +
+  geom_sf(data = voronoi_no2, aes(fill = value),
+          colour = "white", linewidth = 0.2) +
+  geom_sf(data = schweiz, fill = NA, colour = "grey30", linewidth = 0.6) +
+  geom_sf(data = luft, size = 1, colour = "black", alpha = 0.6) +
+  scale_fill_gradient2(
+    low = "steelblue", mid = "lightyellow", high = "firebrick",
+    midpoint = median(luft$value),
+    name = "NO₂ (µg/m³)"
+  ) +
+  labs(
+    title = "NO₂ Interpolation — Nearest Neighbour (Voronoi / Thiessen)",
+    subtitle = "Each polygon takes the value of its nearest monitoring station"
+  ) +
+  theme_void() +
+  theme(legend.position = "right")
+```
+
+### IDW vs. Voronoi — comparison
+
+```{r}
+#| label: comparison-plot
+#| fig-width: 12
+#| fig-height: 5
+
+p_idw <- ggplot() +
+  geom_sf(data = schweiz, fill = "grey95", colour = "grey50") +
+  tidyterra::geom_spatraster(data = r_default) +
+  scale_fill_gradient2(
+    low = "steelblue", mid = "lightyellow", high = "firebrick",
+    midpoint = median(luft$value), name = "NO₂",
+    na.value = NA
+  ) +
+  geom_sf(data = schweiz, fill = NA, colour = "grey30", linewidth = 0.5) +
+  labs(title = "IDW (idp = 2)") +
+  theme_void()
+
+p_vor <- ggplot() +
+  geom_sf(data = voronoi_no2, aes(fill = value),
+          colour = "white", linewidth = 0.2) +
+  geom_sf(data = schweiz, fill = NA, colour = "grey30", linewidth = 0.5) +
+  scale_fill_gradient2(
+    low = "steelblue", mid = "lightyellow", high = "firebrick",
+    midpoint = median(luft$value), name = "NO₂"
+  ) +
+  labs(title = "Nearest Neighbour (Voronoi)") +
+  theme_void()
+
+library(patchwork)
+p_idw + p_vor
+```
+
+### Discussion — IDW vs. Nearest Neighbour
+
+The key difference between the two methods is how they handle the transition
+between stations. IDW produces a smooth, continuous surface where values
+change gradually — consistent with the idea that NO₂ concentrations vary
+continuously across space. Voronoi polygons create hard boundaries: the
+entire area within a polygon gets exactly the value of its nearest station,
+which produces an abrupt, patchy appearance.
+
+For a continuous variable like atmospheric NO₂, IDW is clearly more
+appropriate. The Voronoi approach makes more sense for nominal/categorical
+data, or when you genuinely want to know which station is "responsible" for
+a location — not for estimating a smoothly-varying field.
+
+---
+
+# Part 2 — Density Estimation
+
+Density estimation is different from interpolation. Instead of filling in
+missing values of a measured variable, we are asking: *where are the points
+concentrated?* The input is just point locations — we don't need an
+attribute value per point.
+
+Here we analyse the GPS tracking data of a single red kite (*Milvus milvus*)
+recorded in Switzerland between 2017 and 2019.
+
+## Data
+
+```{r}
+#| label: load-milan
+
+milan <- sf::st_read(path_milan, quiet = TRUE)
+
+cat("Red kite observations:", nrow(milan), "\n")
+cat("CRS:", sf::st_crs(milan)$epsg, "\n")
+cat("Period:", format(min(milan$timestamp), "%Y-%m"), "to",
+              format(max(milan$timestamp), "%Y-%m"), "\n")
+```
+
+```{r}
+#| label: map-milan-points
+#| fig-width: 8
+#| fig-height: 6
+
+ggplot() +
+  geom_sf(data = schweiz, fill = "grey95", colour = "grey60", linewidth = 0.5) +
+  geom_sf(data = milan, alpha = 0.3, size = 0.8, colour = "#c0392b") +
+  labs(
+    title = "Red Kite GPS Locations in Switzerland",
+    subtitle = paste0(nrow(milan), " observations, 2019")
+  ) +
+  theme_void()
+```
+
+## Exercise 1: Kernel Density Estimation (KDE)
+
+KDE places a kernel (smooth bump) over each point and sums them all up to
+get a continuous density surface. The key parameter is `sigma` (bandwidth):
+larger sigma → smoother surface, smaller sigma → more detailed but noisier.
+
+```{r}
+#| label: kde-prep
+#| message: false
+#| warning: false
+
+# Convert to ppp (planar point pattern) needed by spatstat
+milan_ppp <- spatstat.geom::as.ppp(
+  X = sf::st_coordinates(milan),
+  W = spatstat.geom::as.owin(
+    sf::st_bbox(milan) |> as.numeric() |>
+      (\(b) spatstat.geom::owin(c(b[1], b[3]), c(b[2], b[4])))()
+  )
+)
+
+cat("ppp object created:", milan_ppp$n, "points\n")
+```
+
+```{r}
+#| label: kde-bandwidth
+#| message: false
+#| warning: false
+
+# Try four automatic bandwidth selectors
+bw_diggle <- spatstat.explore::bw.diggle(milan_ppp)
+bw_CvL    <- spatstat.explore::bw.CvL(milan_ppp)
+bw_scott  <- spatstat.explore::bw.scott(milan_ppp)
+bw_ppl    <- spatstat.explore::bw.ppl(milan_ppp)
+
+cat(sprintf("bw.diggle : %.0f m\n", bw_diggle))
+cat(sprintf("bw.CvL    : %.0f m\n", bw_CvL))
+cat(sprintf("bw.scott  : %.0f m (x), %.0f m (y)\n",
+            bw_scott[1], bw_scott[2]))
+cat(sprintf("bw.ppl    : %.0f m\n", bw_ppl))
+```
+
+```{r}
+#| label: kde-compute
+#| message: false
+#| warning: false
+
+kde_diggle <- spatstat.explore::density.ppp(milan_ppp, sigma = bw_diggle, eps = 2000)
+kde_CvL    <- spatstat.explore::density.ppp(milan_ppp, sigma = bw_CvL,    eps = 2000)
+kde_scott  <- spatstat.explore::density.ppp(milan_ppp, sigma = bw_scott[1], eps = 2000)
+kde_ppl    <- spatstat.explore::density.ppp(milan_ppp, sigma = bw_ppl,    eps = 2000)
+
+cat("KDE surfaces computed.\n")
+```
+
+```{r}
+#| label: kde-plot
+#| fig-width: 12
+#| fig-height: 8
+#| message: false
+#| warning: false
+
+im_to_rast <- function(kde_im) {
+  r <- terra::rast(kde_im)
+  terra::crs(r) <- "EPSG:2056"
+  r
+}
+
+r_diggle <- im_to_rast(kde_diggle)
+r_CvL    <- im_to_rast(kde_CvL)
+r_scott  <- im_to_rast(kde_scott)
+r_ppl    <- im_to_rast(kde_ppl)
+
+par(mfrow = c(2, 2), mar = c(2, 1, 3, 1))
+
+plot(r_diggle, main = paste0("bw.diggle  σ ≈ ", round(bw_diggle/1000, 1), " km"),
+     col = hcl.colors(50, "YlOrRd", rev = FALSE))
+
+plot(r_CvL, main = paste0("bw.CvL  σ ≈ ", round(bw_CvL/1000, 1), " km"),
+     col = hcl.colors(50, "YlOrRd", rev = FALSE))
+
+plot(r_scott, main = paste0("bw.scott  σ ≈ ", round(bw_scott[1]/1000, 1), " km"),
+     col = hcl.colors(50, "YlOrRd", rev = FALSE))
+
+plot(r_ppl, main = paste0("bw.ppl  σ ≈ ", round(bw_ppl/1000, 1), " km"),
+     col = hcl.colors(50, "YlOrRd", rev = FALSE))
+
+par(mfrow = c(1, 1))
+```
+
+### Discussion — KDE bandwidth choice
+
+The bandwidth `sigma` is the most important parameter in KDE. A very small
+sigma reveals fine-grained clusters but risks overfitting noise — you see
+every GPS fix as a separate hotspot. A large sigma smooths everything out
+and you only see the broad regional pattern.
+
+The automatic selectors gave quite different results here. `bw.diggle`
+tends to produce smaller bandwidths optimised for finding peaks, while
+`bw.ppl` (likelihood cross-validation) is more conservative. For this red
+kite data, a bandwidth around 15–25 km seemed most ecologically meaningful
+— it reveals the core home range areas without being so smooth that all
+spatial structure is lost.
+
+---
+
+## Exercise 2: Voronoi Polygons for Density Visualisation
+
+Voronoi polygons can also visualise point density: areas with small
+polygons indicate high point density (the bird visited frequently),
+areas with large polygons indicate low density (few visits).
+
+```{r}
+#| label: voronoi-milan
+#| message: false
+#| warning: false
+
+milan_union <- sf::st_union(milan)
+voronoi_milan_sfc <- sf::st_voronoi(milan_union)
+
+voronoi_milan_sf <- voronoi_milan_sfc |>
+  sf::st_as_sf() |>
+  sf::st_cast("GEOMETRYCOLLECTION") |>
+  sf::st_collection_extract("POLYGON")
+
+schweiz_2056 <- sf::st_transform(schweiz, sf::st_crs(milan))
+voronoi_milan_ch <- sf::st_intersection(voronoi_milan_sf, schweiz_2056)
+
+voronoi_milan_ch$area_km2 <- as.numeric(sf::st_area(voronoi_milan_ch)) / 1e6
+
+cat("Voronoi cells:", nrow(voronoi_milan_ch), "\n")
+```
+
+```{r}
+#| label: voronoi-milan-plot
+#| fig-width: 8
+#| fig-height: 6
+
+ggplot() +
+  geom_sf(data = voronoi_milan_ch,
+          aes(fill = area_km2),
+          colour = NA) +
+  geom_sf(data = schweiz_2056, fill = NA,
+          colour = "grey30", linewidth = 0.6) +
+  scale_fill_gradient(
+    low  = "#c0392b",
+    high = "#ecf0f1",
+    trans = "log10",
+    name = "Cell area\n(km², log scale)",
+    guide = guide_colourbar(reverse = TRUE)
+  ) +
+  labs(
+    title  = "Red Kite Location Density — Voronoi Approach",
+    subtitle = "Small cells (red) = high density; large cells (light) = low density"
+  ) +
+  theme_void() +
+  theme(legend.position = "right")
+```
+
+### Discussion — KDE vs. Voronoi for density
+
+Both methods reveal that the red kite concentrates its activity in a
+relatively limited part of Switzerland, with hotspots in the western
+Mittelland region. However, they communicate this differently.
+
+KDE produces a smooth, continuous density surface that feels more like a
+probability map — you can clearly see gradients between core areas and
+peripheral zones. Voronoi polygons are more direct: they show exactly where
+the individual GPS fixes are clustered, but the result looks fragmented
+because polygon sizes jump between adjacent cells.
+
+For communicating habitat use to a non-specialist audience, KDE is probably
+clearer. For exploratory data analysis or when you want to see exactly which
+areas were visited most, Voronoi polygons have the advantage of being more
+transparent — every polygon corresponds directly to a real data point, with
+no kernel smoothing decisions involved.
